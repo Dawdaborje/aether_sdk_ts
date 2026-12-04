@@ -188,20 +188,99 @@ export const log = {
   warn: (message: string) => call("log::warn", { message }).then(() => undefined), error: (message: string) => call("log::error", { message }).then(() => undefined),
 };
 
-/** DB primitives keep model typing explicit; chainable query helpers are added below. */
+/** Database filters use the same JSON expression shape as Rust's db::Filter. */
+export class Filter {
+  constructor(readonly value: Record<string, Json> = {}) {}
+  private static op(field: string, op: string, value: Json): Filter { return new Filter({ [field]: { [op]: value } }); }
+  static all(): Filter { return new Filter(); }
+  static fromJson(value: Json): Filter { return value && typeof value === "object" && !Array.isArray(value) ? new Filter(value as Record<string, Json>) : Filter.all(); }
+  static eq(field: string, value: Json): Filter { return Filter.op(field, "eq", value); }
+  static ne(field: string, value: Json): Filter { return Filter.op(field, "ne", value); }
+  static gt(field: string, value: Json): Filter { return Filter.op(field, "gt", value); }
+  static gte(field: string, value: Json): Filter { return Filter.op(field, "gte", value); }
+  static lt(field: string, value: Json): Filter { return Filter.op(field, "lt", value); }
+  static lte(field: string, value: Json): Filter { return Filter.op(field, "lte", value); }
+  static oneOf(field: string, values: Json[]): Filter { return Filter.op(field, "in", values); }
+  static noneOf(field: string, values: Json[]): Filter { return Filter.op(field, "nin", values); }
+  static like(field: string, text: string): Filter { return Filter.op(field, "like", text); }
+  static isEmpty(field: string): Filter { return Filter.op(field, "null", true); }
+  static isSet(field: string): Filter { return Filter.op(field, "null", false); }
+  and(other: Filter): Filter { return Filter.every([this, other]); }
+  or(other: Filter): Filter { return Filter.any([this, other]); }
+  not(): Filter { return new Filter({ not: this.value }); }
+  static any(filters: Filter[]): Filter { return new Filter({ or: filters.map(f => f.value) }); }
+  static every(filters: Filter[]): Filter { return new Filter({ and: filters.map(f => f.value) }); }
+  toJSON(): Json { return this.value; }
+  matchesAll(): boolean { return Object.keys(this.value).length === 0; }
+}
+export type Figure = "count" | { sum: string } | { avg: string } | { min: string } | { max: string };
+export class FindQuery<T = Json> {
+  private query: Record<string, Json>;
+  constructor(private readonly model: string) { this.query = { model, filter: {} }; }
+  filter(field: string, value: Json): this { (this.query.filter as Record<string, Json>)[field] = value; return this; }
+  matching(filter: Filter): this {
+    const cur = this.query.filter as Record<string, Json>;
+    this.query.filter = Object.keys(cur).length ? { and: [cur, filter.value] } : filter.value;
+    return this;
+  }
+  orderBy(field: string): this { this.query.order = field; return this; }
+  expand(field: string): this { this.query.expand = [...(this.query.expand as string[] ?? []), field]; return this; }
+  omit(fields: string[]): this { this.query.omit = [...(this.query.omit as string[] ?? []), ...fields]; return this; }
+  limit(n: number): this { this.query.limit = n; return this; }
+  offset(n: number): this { this.query.offset = n; return this; }
+  asOf(time: string): this { this.query.as_of = time; return this; }
+  async all(): Promise<T[]> { return (await call<any>("db::find", this.query)).data ?? []; }
+  async first(): Promise<T | null> { const r = await call<any>("db::find", { ...this.query, limit: 1 }); return r.data?.[0] ?? null; }
+  async count(): Promise<number> {
+    if (this.query.as_of !== undefined) throw new AetherError("the past cannot be counted; use asOf(..).all()");
+    return Number((await call<any>("db::count", { model: this.model, filter: this.query.filter })).data ?? 0);
+  }
+  async aggregate(group_by: string[], figures: Record<string, Figure>): Promise<Json[]> {
+    if (this.query.as_of !== undefined) throw new AetherError("the past cannot be grouped; use asOf(..).all()");
+    return (await call<any>("db::aggregate", { model: this.model, filter: this.query.filter, group_by, aggs: figures })).data ?? [];
+  }
+}
+export class Transaction {
+  private ops: Json[] = [];
+  create(model: string, data: Json): this { this.ops.push({ op: "create", model, data: cleanRecord(data) }); return this; }
+  update(model: string, id: string, data: Json): this { this.ops.push({ op: "update", model, id, data: cleanRecord(data) }); return this; }
+  delete(model: string, id: string): this { this.ops.push({ op: "delete", model, id }); return this; }
+  increment(model: string, id: string, field: string, by: number): this { this.ops.push({ op: "increment", model, id, field, by }); return this; }
+  intoOps(): Json[] { return [...this.ops]; }
+  async run(): Promise<Json[]> { validateOps(this.ops); return (await call<any>("db::transaction", { ops: this.ops })).data ?? []; }
+  async runQuiet(): Promise<void> { validateOps(this.ops); await call("db::transaction", { ops: this.ops, quiet: true }); }
+}
+function cleanRecord(value: Json): Json { if (!value || typeof value !== "object" || Array.isArray(value)) throw new AetherError("a record must serialize to a JSON object", "invalid_payload"); const result = { ...value }; if (result.id === null) delete result.id; return result; }
+function validateOps(ops: Json[]): void { if (ops.length < 1 || ops.length > 500) throw AetherError.message("a transaction needs 1 to 500 writes"); }
+
+/** DB primitives and typed query builders for plugin models. */
 export const db = {
   async get<T = Json>(model: string, id: string): Promise<T | null> { return call<any>("db::get", { model, id }).then(r => r.data ?? null); },
-  async find<T = Json>(model: string, query: Record<string, Json> = {}): Promise<T[]> { return call<any>("db::find", { model, ...query }).then(r => r.data ?? []); },
+  getOmitting<T = Json>(model: string, id: string, omit: string[]): Promise<T | null> { return call<any>("db::get", { model, id, omit }).then(r => r.data ?? null); },
+  getExpanded<T = Json>(model: string, id: string, expand: string[]): Promise<T | null> { return call<any>("db::get", { model, id, expand }).then(r => r.data ?? null); },
+  getAsOf<T = Json>(model: string, id: string, as_of: Json): Promise<T | null> { return call<any>("db::get", { model, id, as_of }).then(r => r.data ?? null); },
+  transitions(model: string, id: string): Promise<Json[]> { return call<any>("db::transitions", { model, id }).then(r => r.data ?? []); },
+  find<T = Json>(model: string): FindQuery<T> { return new FindQuery<T>(model); },
+  findAll<T = Json>(model: string, query: Record<string, Json> = {}): Promise<T[]> { return call<any>("db::find", { model, filter: {}, ...query }).then(r => r.data ?? []); },
   async create<T = Json>(model: string, data: Json): Promise<T> { return call<any>("db::create", { model, data }).then(r => r.data); },
   async update<T = Json>(model: string, id: string, changes: Json): Promise<T | null> { return call<any>("db::update", { model, id, data: changes }).then(r => r.data ?? null); },
   async delete<T = Json>(model: string, id: string): Promise<T | null> { return call<any>("db::delete", { model, id }).then(r => r.data ?? null); },
-  async count(model: string, filter: Json = {}): Promise<number> { return call<any>("db::count", { model, filter }).then(r => Number(r.data ?? 0)); },
+  async count(model: string, filter: Filter = Filter.all()): Promise<number> { return call<any>("db::count", { model, filter: filter.value }).then(r => Number(r.data ?? 0)); },
+  async search(model: string, q: string | null, fields: string[], filter: Filter = Filter.all(), order?: string, limit?: number, offset?: number): Promise<Json> {
+    const payload: Record<string, Json> = { model, filter: filter.value, fields };
+    if (q?.trim()) payload.q = q.trim(); if (order?.trim()) payload.order = order.trim();
+    if (limit !== undefined) payload.limit = limit; if (offset !== undefined) payload.offset = offset;
+    return call<any>("db::search", payload).then(r => r.data);
+  },
+  async aggregate(model: string, filter: Filter, group_by: string[], aggs: Record<string, Figure>): Promise<Json[]> { return call<any>("db::aggregate", { model, filter: filter.value, group_by, aggs }).then(r => r.data ?? []); },
   async increment<T = Json>(model: string, id: string, field: string, by: number): Promise<T | null> { return call<any>("db::increment", { model, id, field, by }).then(r => r.data ?? null); },
-  async upsert<T = Json>(model: string, key: Json, data: Json): Promise<{ record: T; created: boolean }> { return call<any>("db::upsert", { model, key, data }).then(r => ({ record: r.data, created: Boolean(r.created) })); },
+  async upsert<T = Json>(model: string, key: Json, data: Json): Promise<{ record: T; created: boolean }> { const r = await call<any>("db::upsert", { model, key, data }); return { record: r.data, created: Boolean(r.created) }; },
+  incrementDecimal<T = Json>(model: string, id: string, field: string, by: string): Promise<T | null> { return call<any>("db::increment", { model, id, field, by }).then(r => r.data ?? null); },
   async relate<T = Json>(model: string, field: string, id: string, to: string[]): Promise<T | null> { return call<any>("db::relate", { model, field, id, to }).then(r => r.data ?? null); },
   async unrelate<T = Json>(model: string, field: string, id: string, to: string[]): Promise<T | null> { return call<any>("db::unrelate", { model, field, id, to }).then(r => r.data ?? null); },
-  async related<T = Json>(model: string, field: string, id: string, reverse = false): Promise<T[]> { return call<any>(reverse ? "db::related_reverse" : "db::related", { model, field, id }).then(r => r.data ?? []); },
-  async transaction(operations: Json[]): Promise<Json> { return call("db::transaction", { operations }); },
+  async related<T = Json>(model: string, field: string, id: string, reverse = false): Promise<T[]> { return call<any>("db::related", { model, field, id, ...(reverse ? { reverse: true } : {}) }).then(r => r.data ?? []); },
+  tree(model: string, field: string, id: string) { return new TreeQuery(model, field, id); },
+  transaction(): Transaction { return new Transaction(); },
 };
 
 /** Strict ISO date helpers, independent of the kernel. Dates are represented as YYYY-MM-DD. */
@@ -217,10 +296,31 @@ export const dates = {
   checkOrder(start: string, end: string | null, what: string): void { if (end && this.parseDate(end) < this.parseDate(start)) throw AetherError.message(`${what}: the end (${end}) is before the start (${start})`); },
   overlaps(aStart: string, aEnd: string | null, bStart: string, bEnd: string | null): boolean { return !(aEnd !== null && aEnd < bStart || bEnd !== null && bEnd < aStart); },
   addMonths(text: string, months: number): string { const [y, m, day] = this.parseDate(text).split("-").map(Number); const target = new Date(Date.UTC(y, m - 1 + months, 1)); const last = new Date(Date.UTC(target.getUTCFullYear(), target.getUTCMonth() + 1, 0)).getUTCDate(); target.setUTCDate(Math.min(day, last)); return this.formatDate(target); },
+  parseDateTime(text: string): Date { const d = new Date(text.trim()); if (!/[Tt].*(?:Z|[+-]\d\d:\d\d)$/.test(text.trim()) || Number.isNaN(d.getTime())) throw AetherError.message(`\`${text}\` is not a timestamp like 2026-10-05T08:03:00Z`); return d; },
+  formatDateTime(value: Date): string { return value.toISOString().replace(/\.\d{3}Z$/, "Z"); },
+  parseTime(text: string): string { if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(text.trim())) throw AetherError.message(`\`${text}\` is not a time like 08:30`); return text.trim(); },
+  weekdays(names: string[]): number[] {
+    const days: Record<string, number> = { mon: 1, monday: 1, tue: 2, tues: 2, tuesday: 2, wed: 3, wednesday: 3, thu: 4, thur: 4, thurs: 4, thursday: 4, fri: 5, friday: 5, sat: 6, saturday: 6, sun: 0, sunday: 0 };
+    return names.map(name => { const day = days[name.toLowerCase()]; if (day === undefined) throw AetherError.message(`\`${name}\` is not a weekday like mon or sunday`); return day; });
+  },
+  holidayDates(rows: { date: string; recurring: boolean }[], firstYear: number, lastYear: number): string[] {
+    const out = new Set<string>();
+    for (const row of rows) { const date = this.parseDate(row.date); const [, month, day] = date.split("-").map(Number);
+      if (row.recurring) { for (let year = firstYear; year <= lastYear; year++) { const d = new Date(Date.UTC(year, month - 1, day)); if (d.getUTCMonth() === month - 1) out.add(this.formatDate(d)); } }
+      else { const year = Number(date.slice(0, 4)); if (year >= firstYear && year <= lastYear) out.add(date); }
+    }
+    return [...out].sort();
+  },
   ageOn(born: string, on: string): number { const [y, m, d] = this.parseDate(born).split("-").map(Number); const [oy, om, od] = this.parseDate(on).split("-").map(Number); return Math.max(0, oy - y - (om < m || (om === m && od < d) ? 1 : 0)); },
   monthsBetween(start: string, on: string): number { const [y, m, d] = this.parseDate(start).split("-").map(Number); const [oy, om, od] = this.parseDate(on).split("-").map(Number); return Math.max(0, (oy - y) * 12 + om - m - (od < d ? 1 : 0)); },
   numbered(prefix: string, number: number, width: number): string { return prefix + String(number).padStart(width, "0"); },
 };
+export class Calendar {
+  constructor(public weekend: number[] = [6, 0], public holidays: string[] = []) {}
+  isWorkingDay(text: string): boolean { const date = new Date(`${dates.parseDate(text)}T00:00:00Z`); return !this.weekend.includes(date.getUTCDay()) && !this.holidays.includes(text); }
+  workingDays(start: string, end: string): number { let n = 0; for (let day = dates.parseDate(start); day <= dates.parseDate(end); day = dates.formatDate(new Date(Date.parse(`${day}T00:00:00Z`) + 86400000))) if (this.isWorkingDay(day)) n++; return n; }
+  nextWorkingDay(start: string): string { let day = dates.parseDate(start); for (let i = 0; i < 366; i++) { if (this.isWorkingDay(day)) return day; day = dates.formatDate(new Date(Date.parse(`${day}T00:00:00Z`) + 86400000)); } return day; }
+}
 
 /** Fixed point decimal arithmetic. Values never pass through JavaScript floating point. */
 export class Decimal {
@@ -240,7 +340,8 @@ export class Decimal {
     const amount = BigInt(digits) * (m[1] === "-" ? -1n : 1n); return new Decimal(amount, fraction.length);
   }
   withScale(scale: number): Decimal {
-    if (!Number.isInteger(scale) || scale < 0 || scale > Decimal.MAX_SCALE) throw AetherError.message("at most 9 digits after the point");
+    scale = Math.min(Decimal.MAX_SCALE, scale);
+    if (!Number.isInteger(scale) || scale < 0) throw AetherError.message("at most 9 digits after the point");
     if (scale >= this.scale) return new Decimal(this.units * 10n ** BigInt(scale - this.scale), scale);
     const divisor = 10n ** BigInt(this.scale - scale);
     if (this.units % divisor !== 0n) throw AetherError.message("changing scale would lose decimal digits");
@@ -249,9 +350,38 @@ export class Decimal {
   add(other: Decimal): Decimal { const scale = Math.max(this.scale, other.scale); return new Decimal(this.withScale(scale).units + other.withScale(scale).units, scale); }
   sub(other: Decimal): Decimal { const scale = Math.max(this.scale, other.scale); return new Decimal(this.withScale(scale).units - other.withScale(scale).units, scale); }
   neg(): Decimal { return new Decimal(-this.units, this.scale); }
+  isZero(): boolean { return this.units === 0n; }
+  isNegative(): boolean { return this.units < 0n; }
+  roundTo(scale: number): Decimal {
+    scale = Math.min(Decimal.MAX_SCALE, scale);
+    if (scale >= this.scale) return this.withScale(scale);
+    const divisor = 10n ** BigInt(this.scale - scale); const half = divisor / 2n;
+    const adjusted = this.units >= 0n ? this.units + half : this.units - half;
+    return new Decimal(adjusted / divisor, scale);
+  }
+  timesRatio(numerator: bigint | number, denominator: bigint | number): Decimal {
+    const n = this.units * BigInt(numerator), d = BigInt(denominator); if (!d) throw AetherError.message("cannot divide by zero");
+    return new Decimal(roundQuotient(n, d), this.scale);
+  }
+  times(other: Decimal, scale: number): Decimal {
+    scale = Math.min(scale, Decimal.MAX_SCALE); const product = this.units * other.units; const digits = this.scale + other.scale;
+    const units = digits > scale ? roundQuotient(product, 10n ** BigInt(digits - scale)) : product * 10n ** BigInt(scale - digits);
+    return new Decimal(units, scale);
+  }
+  div(other: Decimal, scale: number): Decimal {
+    if (!other.units) throw AetherError.message("cannot divide by zero"); scale = Math.min(scale, Decimal.MAX_SCALE);
+    const numerator = this.units * 10n ** BigInt(other.scale + scale), denominator = other.units * 10n ** BigInt(this.scale);
+    return new Decimal(roundQuotient(numerator, denominator), scale);
+  }
+  roundToHalf(): Decimal { return this.timesRatio(2, 1).roundTo(0).withScale(this.scale).timesRatio(1, 2); }
   compare(other: Decimal): number { const scale = Math.max(this.scale, other.scale); const a = this.withScale(scale).units, b = other.withScale(scale).units; return a < b ? -1 : a > b ? 1 : 0; }
   toString(): string { const neg = this.units < 0n, digits = (neg ? -this.units : this.units).toString().padStart(this.scale + 1, "0"); const value = this.scale ? `${digits.slice(0, -this.scale)}.${digits.slice(-this.scale)}` : digits; return `${neg ? "-" : ""}${value}`; }
   toJSON(): string { return this.toString(); }
+}
+function roundQuotient(numerator: bigint, denominator: bigint): bigint {
+  const half = (denominator < 0n ? -denominator : denominator) / 2n;
+  const adjusted = (numerator >= 0n) === (denominator > 0n) ? numerator + half : numerator - half;
+  return adjusted / denominator;
 }
 export const records = {
   text(record: Record<string, Json>, field: string): string | null { const value = record[field]; return typeof value === "string" ? value : null; },
@@ -260,10 +390,10 @@ export const records = {
   pick(input: Record<string, Json>, names: string[]): Record<string, Json> { return Object.fromEntries(names.filter(n => Object.hasOwn(input, n)).map(n => [n, input[n]])); },
   async today(): Promise<string> { const current = await context.current() as any; return dates.parseDate(current.today); },
   async nextNumber(series: string, prefix: string, width: number): Promise<string> {
-    let counter = (await db.find<any>("counter", { filter: { key: series }, limit: 1 }))[0];
+    let counter = await db.find<any>("counter").filter("key", series).first();
     if (!counter) {
       try { counter = await db.create<any>("counter", { key: series, next: 0 }); }
-      catch { counter = (await db.find<any>("counter", { filter: { key: series }, limit: 1 }))[0]; }
+      catch { counter = await db.find<any>("counter").filter("key", series).first(); }
     }
     if (!counter?.id) throw AetherError.message("could not start the number series");
     const updated = await db.increment<any>("counter", counter.id, "next", 1);
@@ -290,15 +420,89 @@ export async function runHandler<I, O>(fn: (input: I) => O | Promise<O>, rawInpu
 
 /** Split a serializable batch into chunks, accounting for JSON envelope overhead. */
 export function planChunks<T>(items: T[], maxItems: number, maxBytes: number, overhead = 0): number[] {
-  if (maxItems < 1 || maxBytes < 1) throw AetherError.message("chunk limits must be positive");
-  const sizes = items.map(item => new TextEncoder().encode(JSON.stringify(item)).length);
-  const chunks: number[] = []; let count = 0, bytes = overhead;
-  for (const size of sizes) {
-    if (size + overhead > maxBytes) throw AetherError.message("an item is larger than the chunk size limit");
-    if (count && (count >= maxItems || bytes + size > maxBytes)) { chunks.push(count); count = 0; bytes = overhead; }
-    bytes += size; count++;
+  if (maxItems < 1) throw AetherError.message("a chunk holds at least one item");
+  const budget = Math.max(0, maxBytes - overhead);
+  const ends: number[] = []; let count = 0, bytes = 0, end = 0;
+  if (overhead > maxBytes && items.length) throw AetherError.message("an item is larger than the chunk size limit");
+  for (const item of items) {
+    const size = new TextEncoder().encode(JSON.stringify(item)).length + 1;
+    if (size > budget) throw AetherError.message("an item is larger than the chunk size limit");
+    if (count && (count >= maxItems || bytes + size > budget)) { ends.push(end); count = 0; bytes = 0; }
+    bytes += size; count++; end++;
   }
-  if (count) chunks.push(count); return chunks;
+  if (count) ends.push(end); return ends;
+}
+
+export interface ParallelJobRef { index: number; id: string }
+export interface Launched { group: string; jobs: ParallelJobRef[]; newly_queued: number }
+export interface Chunk<T = Json> { group: string; index: number; count: number; items: T[]; shared: Json }
+export interface Progress { total: number; queued: number; running: number; succeeded: number; failed: number; cancelled: number; missing: number; errors: { index: number; error: string }[] }
+export class FanOut {
+  private options: Record<string, Json> = {};
+  constructor(private readonly fn: string, private groupName?: string, private maxItems = 100, private maxBytes = 48_000, private sharedValue: Json = null) {}
+  group(value: string): this { this.groupName = value; return this; }
+  queue(value: string): this { this.options.queue = value; return this; }
+  shared(value: Json): this { this.sharedValue = value; return this; }
+  chunkSize(value: number): this { this.maxItems = value; return this; }
+  maxBytesLimit(value: number): this { this.maxBytes = value; return this; }
+  delaySecs(value: number): this { this.options.delay_secs = value; return this; }
+  maxAttempts(value: number): this { this.options.max_attempts = value; return this; }
+  async send<T extends Json>(items: T[]): Promise<Launched> {
+    const group = this.groupName; if (!group) throw AetherError.message('name the group: fanOut(..).group("...")');
+    if (!items.length) throw AetherError.message("there is nothing to fan out");
+    const overhead = new TextEncoder().encode(JSON.stringify({ group, index: 0, count: 10_000, items: [], shared: this.sharedValue })).length;
+    const ends = planChunks(items, this.maxItems, this.maxBytes, overhead);
+    if (ends.length > 10_000) throw AetherError.message("too many chunks; use a larger chunk size");
+    const requests: Json[] = []; let start = 0;
+    for (let index = 0; index < ends.length; index++) {
+      const end = ends[index]; const chunk: Chunk<T> = { group, index, count: ends.length, items: items.slice(start, end), shared: this.sharedValue }; start = end;
+      requests.push({ function: this.fn, payload: chunk as unknown as Json, unique_key: `${group}:${index}`, ...this.options });
+    }
+    const jobs: ParallelJobRef[] = []; let newly_queued = 0;
+    try {
+      const reply = await call<any>("scheduler::enqueue_many", { jobs: requests });
+      for (const [index, job] of (reply.data?.jobs ?? []).entries()) { if (job.created !== false) newly_queued++; jobs.push({ index, id: job.id ?? "" }); }
+      if (jobs.length !== requests.length) throw AetherError.message(`the kernel queued ${jobs.length} of ${requests.length} chunks`);
+    } catch (error) {
+      if (!(error instanceof AetherError) || error.kind !== "unknown_command") throw error;
+      for (const [index, request] of requests.entries()) {
+        try { const r = await call<any>("scheduler::enqueue", request); if (r.data?.created !== false) newly_queued++; jobs.push({ index, id: r.data?.id ?? "" }); }
+        catch (e) { throw AetherError.message(`chunk ${index} of ${requests.length} could not be queued (${newly_queued} were): ${String(e)}`); }
+      }
+    }
+    return { group, jobs, newly_queued };
+  }
+}
+export const parallel = {
+  fanOut(fn: string): FanOut { return new FanOut(fn); },
+  async progress(jobs: ParallelJobRef[]): Promise<Progress> {
+    const p: Progress = { total: jobs.length, queued: 0, running: 0, succeeded: 0, failed: 0, cancelled: 0, missing: 0, errors: [] };
+    for (const job of jobs) { const status = await scheduler.job<any>(job.id); if (!status) { p.missing++; continue; }
+      if (status.state === "queued") p.queued++; else if (status.state === "running") p.running++; else if (status.state === "succeeded") p.succeeded++; else if (status.state === "cancelled") p.cancelled++; else { p.failed++; p.errors.push({ index: job.index, error: status.last_error ?? "failed" }); }
+    }
+    return p;
+  },
+  isFinished(p: Progress): boolean { return p.queued === 0 && p.running === 0; },
+  allSucceeded(p: Progress): boolean { return this.isFinished(p) && p.failed === 0 && p.cancelled === 0 && p.missing === 0; },
+  failedIndexes(p: Progress): number[] { return p.errors.map(e => e.index); },
+  join(fn: string, launched: Launched): JoinBuilder { return new JoinBuilder(fn, launched); },
+};
+export class JoinBuilder {
+  private every = 10; private giveUp = 8640; private thenValue: Json = null; private queueName?: string;
+  constructor(private fn: string, private launched: Launched) {}
+  everySecs(seconds: number): this { this.every = Math.max(5, seconds); return this; }
+  giveUpAfter(checks: number): this { this.giveUp = Math.max(1, checks); return this; }
+  payload(value: Json): this { this.thenValue = value; return this; }
+  queue(value: string): this { this.queueName = value; return this; }
+  async send(): Promise<void> { const join: Json = { function: this.fn, group: this.launched.group, jobs: this.launched.jobs, every_secs: this.every, checks_left: this.giveUp, then: this.thenValue, queue: this.queueName ?? null }; const job = scheduler.enqueue(this.fn).payload(join).delaySecs(this.every).uniqueKey(`${this.launched.group}:join:${this.giveUp}`); if (this.queueName) job.queue(this.queueName); await job.send(); }
+}
+export type JoinInput = { function: string; group: string; jobs: ParallelJobRef[]; every_secs: number; checks_left: number; then?: Json; queue?: string | null };
+export async function pollJoin(join: JoinInput): Promise<{ kind: "waiting" } | { kind: "finished" | "gave_up"; progress: Progress }> {
+  const p = await parallel.progress(join.jobs); if (parallel.isFinished(p)) return { kind: "finished", progress: p };
+  if (join.checks_left <= 1) return { kind: "gave_up", progress: p };
+  const next = { ...join, checks_left: join.checks_left - 1 };
+  const job = scheduler.enqueue(join.function).payload(next as unknown as Json).delaySecs(join.every_secs).uniqueKey(`${join.group}:join:${next.checks_left}`);
+  if (join.queue) job.queue(join.queue); await job.send(); return { kind: "waiting" };
 }
 
 function toBase64(bytes: Uint8Array): string {
