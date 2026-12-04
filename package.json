@@ -7,10 +7,20 @@
   "exports": {
     ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
   },
-  "scripts": { "build": "tsc -p tsconfig.json" },
+  "files": ["dist", "examples", "README.md", "LICENSE"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "build:wasm": "npm run build && esbuild examples/plugin.ts --bundle --format=cjs --target=es2020 --outfile=dist/plugin.js && extism-js dist/plugin.js -i examples/plugin.d.ts -o dist/plugin.wasm",
+    "test": "npm run build && node test/sdk.test.mjs"
+  },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "BUSL-1.1",
+  "devDependencies": {
+    "@extism/js-pdk": "^1.1.1",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  },
   "devEngines": {
     "packageManager": {
       "name": "pnpm",
