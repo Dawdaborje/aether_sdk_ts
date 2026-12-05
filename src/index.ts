@@ -245,6 +245,13 @@ export const media = {
   },
 };
 export const files = {
+  /** The last part of a changed file's path: `inbox/a.csv` gives `a.csv`. */
+  fileName(change: { path: string }): string {
+    return change.path.split("/").pop() ?? change.path;
+  },
+  isDeleted(change: { event: string }): boolean {
+    return change.event === "deleted";
+  },
   async read(path: string): Promise<string | null> {
     return (await call<any>("fs::read", { path }))?.data?.text ?? null;
   },
@@ -1485,7 +1492,7 @@ export class Decimal {
       );
     const divisor = 10n ** BigInt(this.scale - scale);
     if (this.units % divisor !== 0n)
-      throw AetherError.message("changing scale would lose decimal digits");
+      throw AetherError.message("the number has more digits after the point than allowed");
     return new Decimal(this.units / divisor, scale);
   }
   add(other: Decimal): Decimal {

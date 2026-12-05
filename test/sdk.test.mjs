@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  AetherError, Decimal, Filter, MockKernel, call, db, extismEntrypoint,
+  AetherError, Decimal, Filter, files, MockKernel, call, db, extismEntrypoint,
   installExtismCommandHost, parallel, planChunks, runHandler,
 } from "../dist/index.js";
 
@@ -93,4 +93,13 @@ test("fan-out falls back to individual scheduler enqueue commands", async () => 
     assert.deepEqual(jobs[0][1].payload.items, ["a", "b"]);
     assert.equal(jobs[1][1].unique_key, "batch-1:1");
   } finally { uninstall(); }
+});
+
+test("kernel failures map to the Rust error kinds and file helpers read a change", async () => {
+  for (const [kind, expected] of [["capability", "capability"], ["db", "db"], ["other", "kernel"]]) {
+    const uninstall = new MockKernel().fail("x::y", kind, "why").install();
+    try { await assert.rejects(call("x::y"), e => e instanceof AetherError && e.kind === expected); } finally { uninstall(); }
+  }
+  assert.equal(files.fileName({ path: "inbox/a.csv" }), "a.csv");
+  assert.equal(files.isDeleted({ event: "deleted" }), true);
 });

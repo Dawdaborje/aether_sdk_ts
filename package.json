@@ -7,7 +7,7 @@
   "exports": {
     ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" }
   },
-  "files": ["dist", "examples", "README.md", "LICENSE"],
+  "files": ["dist", "examples", "README.md", "LICENSE", "NOTICE"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "build:wasm": "npm run build && esbuild examples/plugin.ts --bundle --format=cjs --target=es2020 --outfile=dist/plugin.js && extism-js dist/plugin.js -i examples/plugin.d.ts -o dist/plugin.wasm",
@@ -15,7 +15,7 @@
   },
   "keywords": [],
   "author": "",
-  "license": "BUSL-1.1",
+  "license": "Apache-2.0",
   "devDependencies": {
     "@extism/js-pdk": "^1.1.1",
     "esbuild": "^0.25.0",
