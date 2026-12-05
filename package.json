@@ -10,6 +10,7 @@
   "files": ["dist", "examples", "README.md", "LICENSE", "NOTICE"],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "prepare": "tsc -p tsconfig.json",
     "build:wasm": "npm run build && esbuild examples/plugin.ts --bundle --format=cjs --target=es2020 --outfile=dist/plugin.js && extism-js dist/plugin.js -i examples/plugin.d.ts -o dist/plugin.wasm",
     "test": "npm run build && node test/sdk.test.mjs"
   },
